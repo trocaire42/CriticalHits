@@ -125,6 +125,26 @@ class ArenaState(rx.State):
         finally:
             self.is_loading = False
 
+    async def skip_pair(self):
+        """
+        Skips the current match, preventing it from being displayed again in the current session
+        until all non-skipped matches are resolved. Ignores the current pairing and fetches a new
+        one via _update_pair()
+        """
+        if self.is_loading or self.choice_made: return
+        self.is_loading = True
+        yield
+
+        i, j = self.current_pair[0].id, self.current_pair[1].id
+        self._rank_matrix.skip(i, j)
+        logger.info(f"[*] Skipped pair: {self.current_pair[0].title}, {self.current_pair[1].title}")
+        await self._update_pair()
+
+        yield rx.toast.success("Skipped")
+
+        self.is_loading = False
+
+
     async def undo_last_choice(self):
         """
         Reverts the user's most recent Arena choice via RankMatrix.undo(),
@@ -140,18 +160,23 @@ class ArenaState(rx.State):
             return
 
         # Undo the choice in the matrix and rebuild
-        last_choice = self._rank_matrix.undo()
+        matrix_choice = self._rank_matrix.undo()
+        state_choice = self.prev_pair
 
-        if last_choice:
+        if matrix_choice:
             try:
+                if matrix_choice[0] != state_choice[0].id or matrix_choice[1] != state_choice[1].id:
+                    # If the pair reported by _rank_matrix and prev_pair don't match, rebuild the state
+                    raise DesyncError("Data mismatch in last recorded choice")
+                
                 async with rx.asession() as session:
                     # Delete the choice from the database
                     query = (
                         delete(ArenaChoice)
                         .where(
                             ArenaChoice.user_id == self._user_id,
-                            ArenaChoice.winner_id == last_choice[0],
-                            ArenaChoice.loser_id == last_choice[1]
+                            ArenaChoice.winner_id == matrix_choice[0],
+                            ArenaChoice.loser_id == matrix_choice[1]
                         )
                     )
 
@@ -164,8 +189,11 @@ class ArenaState(rx.State):
                 else:
                     self.prev_pair = None
 
+                # Resurfaces the previous pair to the user instead of recalculating a new one
+                self.current_pair = state_choice
+
                 yield rx.toast.success("Last Choice Reverted")
-            except KeyError:
+            except DesyncError:
                 # Matrix/database are out of sync, rebuild state
                 yield rx.toast.error("Data validation error. Resynchronizing application.")
                 await self._initialize_arena()
@@ -174,14 +202,13 @@ class ArenaState(rx.State):
                 logger.error(f"[!] Database error in undo: {e}")
                 
                 # Reinstate the choice to the matrix if the database delete fails
-                self._rank_matrix.record(last_choice[0], last_choice[1])
+                self._rank_matrix.record(matrix_choice[0], matrix_choice[1])
             finally:
                 self.choice_count = len(self._rank_matrix.choices)
                 self.progress = self._rank_matrix.progress
 
                 try:
                     await self._update_ranked_list()
-                    await self._update_pair()
                 except DesyncError:
                     yield rx.toast.error("Data validation error. Resynchronizing application.")
                     await self._initialize_arena()
@@ -341,15 +368,15 @@ class ArenaState(rx.State):
                 # Rebuilds the win/loss matrix from the user's prior choices
                 self._rank_matrix = RankMatrix.from_choices(game_ids, choices)
 
-                # If anything was skipped when building the matrix, they represent
-                # invalid choices and should be removed from the database.
-                skipped = self._rank_matrix.skipped
-                if skipped:
-                    logger.info(f"[*] Deleting {len(skipped)} invalid choices")
+                # If any invalid choices were encountered when building the matrix,
+                # they should be removed from the database.
+                invalid_choices = self._rank_matrix.invalid
+                if invalid_choices:
+                    logger.info(f"[*] Deleting {len(invalid_choices)} invalid choices")
                     query = (
                         delete(ArenaChoice)
                         .where(
-                            tuple_(ArenaChoice.winner_id, ArenaChoice.loser_id).in_(skipped)
+                            tuple_(ArenaChoice.winner_id, ArenaChoice.loser_id).in_(invalid_choices)
                         )
                     )
 
@@ -431,7 +458,7 @@ class ArenaState(rx.State):
         # Retrieving Game objects from ids
         try:
             game_pair = await self._fetch_game_data(list(id_pair))
-        except KeyError as e:
+        except DesyncError as e:
             raise DesyncError("Error retrieving next pair") from e
         except Exception as e:
             logger.error(f"[!] Error retrieving next pair: {e}")
@@ -449,7 +476,7 @@ class ArenaState(rx.State):
         Returns: 
             game_data: List of Game objects corresponding to the provided IDs (in order)
         Raises:
-            KeyError: If an ID in the provided list does not exist in the database
+            DesyncError: If an ID in the provided list does not exist in the database
         """
         if not game_ids:
             return []
@@ -468,7 +495,11 @@ class ArenaState(rx.State):
             for g in result.all():
                 games_map[g.id] = g
 
-        game_data = [games_map[gid] for gid in game_ids]
+        try:
+            game_data = [games_map[gid] for gid in game_ids]
+        except KeyError:
+            raise DesyncError("One or more requested games were not found in the user's collection")
+        
         return game_data
 
     async def _update_ranked_list(self):
@@ -487,7 +518,7 @@ class ArenaState(rx.State):
 
         try:
             games_list = await self._fetch_game_data(game_ids)
-        except KeyError as e:
+        except DesyncError as e:
             raise DesyncError("Error updating ranked list") from e
         except Exception as e:
             logger.error(f"[!] Error updating leaderboard: {e}")

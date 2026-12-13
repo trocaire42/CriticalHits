@@ -94,6 +94,21 @@ def _battle_ready():
                 rx.hover_card.root(
                     rx.hover_card.trigger(
                         rx.button(
+                            rx.icon(tag="forward", color="gray"),
+                            variant="ghost",
+                            color_scheme="gray",
+                            on_click=ArenaState.skip_pair
+                        ),
+                    ),
+                    rx.hover_card.content(
+                        rx.text("Skip Current Match", class_name="arena-tooltip"),
+                        align="center",
+                        side="top"
+                    )
+                ),
+                rx.hover_card.root(
+                    rx.hover_card.trigger(
+                        rx.button(
                             rx.icon(tag="undo-2", color="gray"),
                             variant="ghost",
                             color_scheme="gray",
@@ -136,9 +151,7 @@ def _battle_ready():
                         ),
                     ),
                     rx.hover_card.content(
-                        rx.vstack(
-                            rx.text("Reset ALL Choices", class_name="arena-tooltip")
-                        ),
+                        rx.text("Reset ALL Choices", class_name="arena-tooltip"),
                         align="center",
                         side="top"
                     )

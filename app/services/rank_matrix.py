@@ -1,5 +1,4 @@
 import math
-from typing import Optional
 import numpy as np
 
 class RankMatrix:
@@ -8,8 +7,9 @@ class RankMatrix:
         self._index: dict[int, int] = {g: i for i, g in enumerate(self._ids)}
         n = len(self._ids)
         self._matrix = np.zeros((n, n), dtype=bool)
+        self._skipped = np.zeros((n, n), dtype=bool)
         self._log: list[tuple[int, int]] = []
-        self.skipped: list[tuple[int, int]] = []  # choices ignored by from_choices
+        self.invalid: list[tuple[int, int]] = []  # choices ignored by from_choices
 
     @property
     def node_count(self) -> int:
@@ -81,12 +81,12 @@ class RankMatrix:
         graph = cls(game_ids)
         for winner, loser in choices:
             if winner not in graph._index or loser not in graph._index or winner == loser:
-                graph.skipped.append((winner, loser))
+                graph.invalid.append((winner, loser))
                 continue
             try:
                 graph.record(winner, loser)
             except ValueError:
-                graph.skipped.append((winner, loser))
+                graph.invalid.append((winner, loser))
         return graph
 
     def record(self, winner: int, loser: int) -> bool:
@@ -123,7 +123,7 @@ class RankMatrix:
         self._log.append((winner, loser))
         return True
 
-    def undo(self) -> Optional[tuple[int, int]]:
+    def undo(self) -> tuple[int, int] | None:
         """
         Reverses the most recent decision and rebuilds the matrix.
         
@@ -136,6 +136,15 @@ class RankMatrix:
         last = self._log.pop()
         self._rebuild()
         return last
+
+    def skip(self, choice_a: int, choice_b: int):
+        """
+        Skips the current pair, preventing it from appearing until no non-skipped options remain.
+        """
+        i, j = self._index[choice_a], self._index[choice_b]
+
+        self._skipped[i][j] = True
+        self._skipped[j][i] = True
 
     def _rebuild(self):
         """
@@ -174,7 +183,7 @@ class RankMatrix:
 
         return scores
 
-    def get_next_pair(self) -> Optional[tuple[int, int]]:
+    def get_next_pair(self) -> tuple[int, int] | None:
         """
         Determines the next pair of items to display for comparison. Selects a node with the
         largest range of possible positions in the final ranking, then finds a second node
@@ -189,13 +198,21 @@ class RankMatrix:
 
         wins = self._matrix.sum(axis=1)
         losses = self._matrix.sum(axis=0)
-        degrees = wins + losses
 
-        # Finds all unresolved pairs
-        undecided_mask = ~(self._matrix | self._matrix.T)
+        # Add skipped pairs to degree, but not wins/losses. Only using one axis since skips are always mirrored.
+        degrees = wins + losses + self._skipped.sum(axis=0)
+
+        # Finds all unresolved and non-skipped pairs
+        undecided_mask = ~(self._matrix | self._matrix.T | self._skipped)
         np.fill_diagonal(undecided_mask, False)
 
-        # No unresolved pairs; ranking complete
+        # Available options have all been skipped; clear the skipped list and try again
+        if not undecided_mask.any() and self._skipped.any():
+            self._skipped.fill(False)
+            undecided_mask = ~(self._matrix | self._matrix.T)
+            np.fill_diagonal(undecided_mask, False)
+
+        # Still no unresolved pairs; ranking complete
         if not undecided_mask.any(): return None
 
         # Choose a target node with the highest uncertainty (fewest resolved matches)

@@ -7,7 +7,8 @@ class RankMatrix:
         self._index: dict[int, int] = {g: i for i, g in enumerate(self._ids)}
         n = len(self._ids)
         self._matrix = np.zeros((n, n), dtype=bool)
-        self._skipped = np.zeros((n, n), dtype=bool)
+        self._skipped: set[tuple[int, int]] = set()
+        self._skip_count = np.zeros(n, dtype=int)
         self._log: list[tuple[int, int]] = []
         self.invalid: list[tuple[int, int]] = []  # choices ignored by from_choices
 
@@ -142,9 +143,11 @@ class RankMatrix:
         Skips the current pair, preventing it from appearing until no non-skipped options remain.
         """
         i, j = self._index[choice_a], self._index[choice_b]
+        pair = (min(i, j), max(i, j))
 
-        self._skipped[i][j] = True
-        self._skipped[j][i] = True
+        if pair not in self._skipped:
+            self._skipped.add(pair)
+            self._skip_count[[i, j]] += 1
 
     def _rebuild(self):
         """
@@ -199,18 +202,30 @@ class RankMatrix:
         wins = self._matrix.sum(axis=1)
         losses = self._matrix.sum(axis=0)
 
-        # Add skipped pairs to degree, but not wins/losses. Only using one axis since skips are always mirrored.
-        degrees = wins + losses + self._skipped.sum(axis=0)
+        # Add skipped pairs to degree, treating them as 'resolved' for calculating uncertainty
+        degrees = wins + losses + self._skip_count
 
-        # Finds all unresolved and non-skipped pairs
-        undecided_mask = ~(self._matrix | self._matrix.T | self._skipped)
+        # Finds all unresolved pairs
+        undecided_mask = ~(self._matrix | self._matrix.T)
         np.fill_diagonal(undecided_mask, False)
 
-        # Available options have all been skipped; clear the skipped list and try again
-        if not undecided_mask.any() and self._skipped.any():
-            self._skipped.fill(False)
+        if self._skipped:
+            # Retrieve a list of skipped pairs
+            skips = np.array(list(self._skipped), ndmin=2)
+
+            # Add the inverse of each pair to the list to maintain symmetry
+            coords = np.concatenate([skips, skips[:, ::-1]])
+
+            # Mask out all skipped pairs
+            undecided_mask[coords[:, 0], coords[:, 1]] = False
+
+        # Nothing left but skipped pairs; clear the skipped list, recalculate the mask and degrees, and continue
+        if not undecided_mask.any() and self._skipped:
+            self._skipped = set()
+            self._skip_count.fill(0)
             undecided_mask = ~(self._matrix | self._matrix.T)
             np.fill_diagonal(undecided_mask, False)
+            degrees = wins + losses
 
         # Still no unresolved pairs; ranking complete
         if not undecided_mask.any(): return None

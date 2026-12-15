@@ -127,8 +127,8 @@ class ArenaState(rx.State):
 
     async def skip_pair(self):
         """
-        Skips the current match, preventing it from being displayed again in the current session
-        until all non-skipped matches are resolved. Ignores the current pairing and fetches a new
+        Skips the current pair, preventing it from being displayed again in the current session
+        until all non-skipped pairs are resolved. Ignores the current pairing and fetches a new
         one via _update_pair()
         """
         if self.is_loading or self.choice_made: return
@@ -165,7 +165,10 @@ class ArenaState(rx.State):
 
         if matrix_choice:
             try:
-                if matrix_choice[0] != state_choice[0].id or matrix_choice[1] != state_choice[1].id:
+                if (not state_choice
+                    or matrix_choice[0] != state_choice[0].id
+                    or matrix_choice[1] != state_choice[1].id
+                ):
                     # If the pair reported by _rank_matrix and prev_pair don't match, rebuild the state
                     raise DesyncError("Data mismatch in last recorded choice")
                 

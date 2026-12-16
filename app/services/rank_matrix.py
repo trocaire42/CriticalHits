@@ -90,7 +90,7 @@ class RankMatrix:
                 graph.invalid.append((winner, loser))
         return graph
 
-    def record(self, winner: int, loser: int) -> bool:
+    def record(self, winner: int, loser: int):
         """
         Record the user's choice (winner > loser), as well as all implied wins/losses. 
         Adds the choice to the log if the record succeeds.
@@ -98,20 +98,16 @@ class RankMatrix:
         Args:
             winner: Integer ID for the winning game
             loser: Integer ID for the losing game
-        Returns:
-            success: True if the matrix was updated by the choice, False if this was already known.
         Raises:
-            ValueError: If loser > winner is already known or winner == loser
+            ValueError: If winner == loser or a relationship between them is already known
         """
         if winner == loser:
             raise ValueError("A game cannot be compared with itself")
         
         i, j = self._index[winner], self._index[loser]
 
-        if self._matrix[j, i]:
-            raise ValueError(f"{loser} is already preferred over {winner}")
-        if self._matrix[i, j]:
-            return False
+        if self._matrix[i, j] or self._matrix[j, i]:
+            raise ValueError(f"Relationship between games {winner} and {loser} already known")
 
         # Collect everything that beats the winner (predecessors)
         # and everything that the loser beats (successors)

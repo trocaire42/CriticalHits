@@ -27,6 +27,7 @@ class RankExporter:
                     image_bytes = await element.screenshot(type="png")
                 except Exception as e:
                     logger.error(f"[!] Error in playwright screenshot generation: {e}")
+                    raise
                 finally:
                     await browser.close()
 

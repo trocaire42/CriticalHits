@@ -3,7 +3,6 @@ import asyncio
 import logging
 from typing import Any, Iterable
 from sqlmodel import select, delete, tuple_
-from sqlalchemy.orm import selectinload
 from app.models import Game, ArenaChoice, User, Collection
 from app.services.rank_matrix import RankMatrix
 from app.services.rank_export import RankExporter
@@ -90,23 +89,20 @@ class ArenaState(rx.State):
 
         # Checks to ensure the user is logged in
         if not self._user_id:
-            rx.redirect(f"{ROUTES['login']}?r={ROUTES['battle']}")
+            yield rx.redirect(f"{ROUTES['login']}?r={ROUTES['battle']}")
             return
 
         self.choice_made = True
         self.is_loading = True
 
-        # Storing the previous pair in (winner, loser) order
-        self.prev_pair = (self.current_pair[index], self.current_pair[1 - index])
+        winner = self.current_pair[index]
+        loser = self.current_pair[1 - index]
         self.winner_index = index
         yield
 
         # Start updating database and calculating next pair
         update_task = asyncio.create_task(
-            self._handle_selection(
-                self.prev_pair[0].id,
-                self.prev_pair[1].id
-            )
+            self._handle_selection(winner.id, loser.id)
         )
 
         # Wait for animations to play
@@ -119,16 +115,20 @@ class ArenaState(rx.State):
         # If background tasks aren't finished yet, wait for them
         try:
             await update_task
+            self.prev_pair = (winner, loser)
         except DesyncError:
             yield rx.toast.error("Data validation error. Resynchronizing application.")
             await self._initialize_arena()
+        except Exception as e:
+            logger.error(f"[!] Database error in choice handler: {e}")
+            yield rx.toast.error("Database error when recording match result. Please try again.")
         finally:
             self.is_loading = False
 
     async def skip_pair(self):
         """
-        Skips the current pair, preventing it from being displayed again in the current session
-        until all non-skipped pairs are resolved. Ignores the current pairing and fetches a new
+        Skips the current match, preventing it from being displayed again in the current session
+        until all non-skipped matches are resolved. Ignores the current pairing and fetches a new
         one via _update_pair()
         """
         if self.is_loading or self.choice_made: return
@@ -138,11 +138,17 @@ class ArenaState(rx.State):
         i, j = self.current_pair[0].id, self.current_pair[1].id
         self._rank_matrix.skip(i, j)
         logger.info(f"[*] Skipped pair: {self.current_pair[0].title}, {self.current_pair[1].title}")
-        await self._update_pair()
-
         yield rx.toast.success("Skipped")
 
-        self.is_loading = False
+        try:
+            await self._update_pair()
+        except DesyncError:
+            # Matrix/database are out of sync, rebuild state
+            yield rx.toast.error("Data validation error. Resynchronizing application.")
+            await self._initialize_arena()
+            return
+        finally:
+            self.is_loading = False
 
 
     async def undo_last_choice(self):
@@ -150,14 +156,14 @@ class ArenaState(rx.State):
         Reverts the user's most recent Arena choice via RankMatrix.undo(),
         then deletes the choice from the database and resynchronizes the UI.
         """
+        # Checks to ensure the user is logged in
+        if not self._user_id:
+            yield rx.redirect(f"{ROUTES['login']}?r={ROUTES['battle']}")
+            return
+            
         if self.is_loading or self.choice_made: return
         self.is_loading = True
         yield
-
-        # Checks to ensure the user is logged in
-        if not self._user_id:
-            rx.redirect(f"{ROUTES['login']}?r={ROUTES['battle']}")
-            return
 
         # Undo the choice in the matrix and rebuild
         matrix_choice = self._rank_matrix.undo()
@@ -206,6 +212,8 @@ class ArenaState(rx.State):
                 
                 # Reinstate the choice to the matrix if the database delete fails
                 self._rank_matrix.record(matrix_choice[0], matrix_choice[1])
+
+                yield rx.toast.error("Undo failed due to database error. Please try again.")
             finally:
                 self.choice_count = len(self._rank_matrix.choices)
                 self.progress = self._rank_matrix.progress
@@ -231,14 +239,14 @@ class ArenaState(rx.State):
         Completely resets all user choices, deleting them from the database
         and refreshing to a 'blank slate' UI.
         """
+        # Checks to ensure the user is logged in
+        if not self._user_id:
+            yield rx.redirect(f"{ROUTES['login']}?r={ROUTES['battle']}")
+            return
+        
         if self.is_loading: return
         self.is_loading = True
         yield
-
-        # Checks to ensure the user is logged in
-        if not self._user_id:
-            rx.redirect(f"{ROUTES['login']}?r={ROUTES['battle']}")
-            return
 
         try:
             async with rx.asession() as session:
@@ -249,31 +257,32 @@ class ArenaState(rx.State):
 
                 await session.exec(query)
                 await session.commit()
+
+            yield rx.toast.success("All choices reset")
         except Exception as e:
             yield rx.toast.error("Database error. Please try again.")
             logger.error(f"[!] Database error in reset: {e}")
         finally:
             await self._initialize_arena()
-            yield rx.toast.success("All choices reset")
             self.is_loading = False
 
     async def export_image(self, count: int = 100):
         # Checks to ensure the user is logged in
         if not self._user_id:
-            rx.redirect(f"{ROUTES['login']}?r={ROUTES['battle']}")
+            yield rx.redirect(f"{ROUTES['login']}?r={ROUTES['battle']}")
             return
         
         self.is_exporting = True
         yield
 
-        # Rebuilding arena to ensure the ranking is actually complete
-        await self._initialize_arena()
-
-        if not self._rank_matrix or not self._rank_matrix.is_complete:
-            self.is_exporting = False
-            return
-
         try:
+            # Rebuilding arena to ensure the ranking is actually complete
+            await self._initialize_arena()
+
+            if not self._rank_matrix or not self._rank_matrix.is_complete:
+                self.is_exporting = False
+                return
+
             # Fetching the user's UUID for URL generation
             async with rx.asession() as session:
                 query = select(User).where(User.id == self._user_id)
@@ -292,26 +301,26 @@ class ArenaState(rx.State):
     async def export_text(self):
         # Checks to ensure the user is logged in
         if not self._user_id:
-            rx.redirect(f"{ROUTES['login']}?r={ROUTES['battle']}")
+            yield rx.redirect(f"{ROUTES['login']}?r={ROUTES['battle']}")
             return
         
         self.is_exporting = True
         yield
 
-        # Rebuilding arena to ensure the ranking is actually complete
-        await self._initialize_arena()
-
-        if not self._rank_matrix or not self._rank_matrix.is_complete:
-            self.is_exporting = False
-            return
-
-        output_list = []
-        for item in self.ranked_results:
-            output_list.append(f"#{item['rank']}: {item['game'].title}")
-
-        output = "\n".join(output_list)
-
         try:
+            # Rebuilding arena to ensure the ranking is actually complete
+            await self._initialize_arena()
+
+            if not self._rank_matrix or not self._rank_matrix.is_complete:
+                self.is_exporting = False
+                return
+
+            output_list = []
+            for item in self.ranked_results:
+                output_list.append(f"#{item['rank']}: {item['game'].title}")
+
+            output = "\n".join(output_list)
+
             yield rx.download(data=output, filename="RankedResults.txt")
         except Exception as e:
             logger.error(f"[!] Export failed: {e}")
@@ -343,30 +352,34 @@ class ArenaState(rx.State):
         """
         Rebuilds the matrix of arena results from scratch from the user's collection
         and recorded choices in the database. Automatically removes any orphaned or
-        invalid choices from the database via RankMatrix's .skipped property.
+        invalid choices from the database via RankMatrix's .invalid property.
 
         Only called from _initialize_arena(), which clears state variables first.
         """
         try:
             async with rx.asession() as session:
-                # Gets a list of all games and choices associated with the user
+                # Retrieves all games in the user's collection
                 query = (
-                    select(User)
-                    .where(User.id == self._user_id)
-                    .options(
-                        selectinload(User.collection),
-                        selectinload(User.choices)
-                    )
+                    select(Collection.game_id)
+                    .where(Collection.user_id == self._user_id)
                 )
                 result = await session.exec(query)
-                user = result.one()
 
-                game_ids = []
-                choices = []
-                for game in user.collection:
-                    game_ids.append(game.id)
-                for choice in user.choices:
-                    choices.append((choice.winner_id, choice.loser_id))
+                game_ids = list(result.all())
+
+                # Retrieves all Arena choices for the user in the order they were made
+                query = (
+                    select(ArenaChoice)
+                    .where(ArenaChoice.user_id == self._user_id)
+                    .order_by(ArenaChoice.id)
+                )
+
+                result = await session.exec(query)
+
+                choices = [
+                    (choice.winner_id, choice.loser_id)
+                    for choice in result.all()
+                ]
 
                 # Rebuilds the win/loss matrix from the user's prior choices
                 self._rank_matrix = RankMatrix.from_choices(game_ids, choices)
@@ -379,7 +392,11 @@ class ArenaState(rx.State):
                     query = (
                         delete(ArenaChoice)
                         .where(
-                            tuple_(ArenaChoice.winner_id, ArenaChoice.loser_id).in_(invalid_choices)
+                            ArenaChoice.user_id == self._user_id,
+                            tuple_(
+                                ArenaChoice.winner_id,
+                                ArenaChoice.loser_id
+                            ).in_(invalid_choices)
                         )
                     )
 
@@ -411,17 +428,12 @@ class ArenaState(rx.State):
         Raises:
             DesyncError: When an invalid or already-known selection is made.
         """
-        success = False
         try:
-            success = self._rank_matrix.record(winner, loser)
+            self._rank_matrix.record(winner, loser)
         except ValueError as e:
             logger.error(f"[!] Error recording ({winner}, {loser}): {e}")
-            success = False
-
-        # Re-initializing the state due to failure conditions
-        if not success:
-            raise DesyncError(f"Error recording ({winner}, {loser})")
-
+            raise DesyncError(f"Error recording ({winner}, {loser})") from e
+            
         try:
             async with rx.asession() as session:
                 choice = ArenaChoice(
@@ -433,14 +445,14 @@ class ArenaState(rx.State):
                 )
                 session.add(choice)
                 await session.commit()
-        except Exception as e:
-            logger.error(f"[!] Database error in choice handler: {e}")
+        except Exception:
             self._rank_matrix.undo()
-        finally:
-            self.choice_count = len(self._rank_matrix.choices)
-            self.progress = self._rank_matrix.progress
-            await self._update_ranked_list()
-            await self._update_pair()
+            raise
+
+        self.choice_count = len(self._rank_matrix.choices)
+        self.progress = self._rank_matrix.progress
+        await self._update_ranked_list()
+        await self._update_pair()
 
     async def _update_pair(self):
         """

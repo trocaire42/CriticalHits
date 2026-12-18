@@ -197,9 +197,10 @@ class RankMatrix:
 
         wins = self._matrix.sum(axis=1)
         losses = self._matrix.sum(axis=0)
+        degrees = wins + losses
 
         # Add skipped pairs to degree, treating them as 'resolved' for calculating uncertainty
-        degrees = wins + losses + self._skip_count
+        activity = degrees + self._skip_count
 
         # Finds all unresolved pairs
         undecided_mask = ~(self._matrix | self._matrix.T)
@@ -215,22 +216,23 @@ class RankMatrix:
             # Mask out all skipped pairs
             undecided_mask[coords[:, 0], coords[:, 1]] = False
 
-        # Nothing left but skipped pairs; clear the skipped list, recalculate the mask and degrees, and continue
+        # Nothing left but skipped pairs: clear the skipped list,
+        # remove skips from mask and activity count, and continue
         if not undecided_mask.any() and self._skipped:
             self._skipped = set()
             self._skip_count.fill(0)
             undecided_mask = ~(self._matrix | self._matrix.T)
             np.fill_diagonal(undecided_mask, False)
-            degrees = wins + losses
+            activity = degrees
 
-        # Still no unresolved pairs; ranking complete
+        # Still no unresolved pairs: ranking complete
         if not undecided_mask.any(): return None
 
-        # Choose a target node with the highest uncertainty (fewest resolved matches)
+        # Choose a target node with the highest uncertainty (lowest activity)
         # Random choice if multiple nodes are tied
-        min_deg = np.min(degrees)
-        min_deg_nodes = np.where(degrees == min_deg)[0]
-        i = np.random.choice(min_deg_nodes)
+        min_activity = np.min(activity)
+        min_activity_nodes = np.where(activity == min_activity)[0]
+        i = np.random.choice(min_activity_nodes)
 
         i_mask = undecided_mask[i]
         if not np.any(i_mask):
@@ -254,6 +256,7 @@ class RankMatrix:
         min_dist = np.min(distances[i_mask])
 
         # Tiebreaker: find the degree of all nodes that share the minimum midpoint distance
+        # Ignore skips for this calculation, only resolved information counts
         tiebreakers = np.where((distances == min_dist) & (i_mask), degrees, -1)
 
         # Find the maximum degree of those nodes and filter again
